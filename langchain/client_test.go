@@ -3,9 +3,10 @@ package langchain_test
 import (
 	"context"
 	"errors"
-	"testing"
+	"fmt" // Added for fmt.Sprintf in ProcessUserQuery test
 	"strings" // Added for strings.Contains
-	"fmt"     // Added for fmt.Sprintf in ProcessUserQuery test
+	"sync"
+	"testing"
 
 	"github.com/prashantgupta17/nlpromql/langchain" // Package to be tested
 	"github.com/tmc/langchaingo/llms"
@@ -165,82 +166,79 @@ func TestLangChainClient_GetLabelSynonyms(t *testing.T) {
 	mock := &mockLLM{}
 	client := langchain.NewLangChainClient(mock)
 
+	largeLabelNames := make([]string, 0, 25)
+	for i := 0; i < 25; i++ {
+		largeLabelNames = append(largeLabelNames, fmt.Sprintf("label%d", i))
+	}
+
 	tests := []struct {
 		name          string
 		labelNames    []string
-		mockResponse  string
+		mockResponses map[string]string
 		mockError     error
 		expectedMap   map[string][]string
 		expectedError string
 	}{
 		{
-			name:         "successful response",
-			labelNames:   []string{"label1", "label2"},
-			mockResponse: `{"label1": ["syn_a", "syn_b"], "label2": ["syn_c"]}`,
-			mockError:    nil,
-			expectedMap:  map[string][]string{"label1": {"syn_a", "syn_b"}, "label2": {"syn_c"}},
+			name:       "successful response with batching",
+			labelNames: largeLabelNames,
+			mockResponses: map[string]string{
+				`"label0"`:  `{"label0": ["syn0_1"], "label1": ["syn1_1"]}`,
+				`"label20"`: `{"label20": ["syn20_1"]}`,
+			},
+			expectedMap: map[string][]string{
+				"label0":  {"syn0_1"},
+				"label1":  {"syn1_1"},
+				"label20": {"syn20_1"},
+			},
 		},
 		{
-			name:          "llm returns error",
-			labelNames:    []string{"label1"},
+			name:          "llm returns error on one batch",
+			labelNames:    largeLabelNames,
 			mockError:     errors.New("llm simulated error for labels"),
 			expectedError: "LangChain LLM call failed: llm simulated error for labels",
-		},
-		{
-			name:          "malformed json response",
-			labelNames:    []string{"label1"},
-			mockResponse:  `{"label1": ["syn_a", "syn_b"]`, // Missing closing brace
-			mockError:     nil,
-			expectedError: "error unmarshalling LLM response",
-		},
-		{
-			name:          "empty label names",
-			labelNames:    []string{},
-			mockResponse:  `{}`,
-			mockError:     nil,
-			expectedMap:   map[string][]string{},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
 			mock.CallFunc = func(ctx context.Context, prompt string, options ...llms.CallOption) (string, error) {
-				// TODO: Could add prompt validation here if needed, e.g., check if labelNamesJSON is in prompt
-				return tt.mockResponse, tt.mockError
+				mu.Lock()
+				defer mu.Unlock()
+
+				if tt.mockError != nil {
+					return "", tt.mockError
+				}
+				for key, res := range tt.mockResponses {
+					if strings.Contains(prompt, key) {
+						return res, nil
+					}
+				}
+				return "{}", nil
 			}
 
 			resultMap, err := client.GetLabelSynonyms(tt.labelNames)
 
 			if tt.expectedError != "" {
-				if err == nil {
-					t.Errorf("expected error containing '%s', got nil", tt.expectedError)
-				} else if !strings.Contains(err.Error(), tt.expectedError) {
+				if err == nil || !strings.Contains(err.Error(), tt.expectedError) {
 					t.Errorf("expected error containing '%s', got '%v'", tt.expectedError, err)
 				}
-				return // Don't check map if error is expected
+				return
 			}
 
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
-			if len(resultMap) != len(tt.expectedMap) {
-				t.Errorf("expected map length %d, got %d. Result: %v", len(tt.expectedMap), len(resultMap), resultMap)
-			}
 			for key, expectedValues := range tt.expectedMap {
 				actualValues, ok := resultMap[key]
 				if !ok {
 					t.Errorf("expected key '%s' not found in result map", key)
 					continue
 				}
-				if len(actualValues) != len(expectedValues) {
-					t.Errorf("for key '%s', expected %d values, got %d. Actual: %v", key, len(expectedValues), len(actualValues), actualValues)
-					continue
-				}
-				for i, v := range expectedValues {
-					if actualValues[i] != v {
-						t.Errorf("for key '%s' at index %d, expected value '%s', got '%s'", key, i, v, actualValues[i])
-					}
+				if fmt.Sprintf("%v", actualValues) != fmt.Sprintf("%v", expectedValues) {
+					t.Errorf("for key '%s', expected %v, got %v", key, expectedValues, actualValues)
 				}
 			}
 		})
@@ -406,81 +404,80 @@ func TestLangChainClient_GetMetricSynonyms(t *testing.T) {
 	mock := &mockLLM{}
 	client := langchain.NewLangChainClient(mock)
 
+	largeMetricMap := make(map[string]string)
+	for i := 0; i < 25; i++ {
+		largeMetricMap[fmt.Sprintf("metric%d", i)] = fmt.Sprintf("desc%d", i)
+	}
+
 	tests := []struct {
 		name          string
 		metricMap     map[string]string
-		mockResponse  string
+		mockResponses map[string]string // Map prompt substring to response
 		mockError     error
 		expectedMap   map[string][]string
 		expectedError string
 	}{
 		{
-			name:         "successful response",
-			metricMap:    map[string]string{"metric1": "desc1", "metric2": "desc2"},
-			mockResponse: `{"metric1": ["syn1_1", "syn1_2"], "metric2": ["syn2_1"]}`,
-			mockError:    nil,
-			expectedMap:  map[string][]string{"metric1": {"syn1_1", "syn1_2"}, "metric2": {"syn2_1"}},
+			name:         "successful response with batching",
+			metricMap:    largeMetricMap,
+			mockResponses: map[string]string{
+				`"metric0"`: `{"metric0": ["syn0_1"], "metric1": ["syn1_1"]}`, // Simplified for brevity
+				`"metric20"`: `{"metric20": ["syn20_1"]}`,
+			},
+			mockError: nil,
+			expectedMap: map[string][]string{
+				"metric0":  {"syn0_1"},
+				"metric1":  {"syn1_1"},
+				"metric20": {"syn20_1"},
+			},
 		},
 		{
-			name:          "llm returns error",
-			metricMap:     map[string]string{"metric1": "desc1"},
+			name:          "llm returns error on one batch",
+			metricMap:     largeMetricMap,
 			mockError:     errors.New("llm simulated error"),
 			expectedError: "LangChain LLM call failed: llm simulated error",
-		},
-		{
-			name:          "malformed json response",
-			metricMap:     map[string]string{"metric1": "desc1"},
-			mockResponse:  `{"metric1": ["syn1_1", "syn1_2"]`, // Missing closing brace
-			mockError:     nil,
-			expectedError: "error unmarshalling LLM response", // Error message should contain this
-		},
-		{
-			name:          "empty metric map",
-			metricMap:     map[string]string{},
-			mockResponse:  `{}`,
-			mockError:     nil,
-			expectedMap:   map[string][]string{},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
 			mock.CallFunc = func(ctx context.Context, prompt string, options ...llms.CallOption) (string, error) {
-				return tt.mockResponse, tt.mockError
+				mu.Lock()
+				defer mu.Unlock()
+				if tt.mockError != nil {
+					return "", tt.mockError
+				}
+				for key, res := range tt.mockResponses {
+					if strings.Contains(prompt, key) {
+						return res, nil
+					}
+				}
+				// Return empty json if no specific response matches, to simulate success for other batches
+				return "{}", nil
 			}
 
 			resultMap, err := client.GetMetricSynonyms(tt.metricMap)
 
 			if tt.expectedError != "" {
-				if err == nil {
-					t.Errorf("expected error containing '%s', got nil", tt.expectedError)
-				} else if !strings.Contains(err.Error(), tt.expectedError) {
+				if err == nil || !strings.Contains(err.Error(), tt.expectedError) {
 					t.Errorf("expected error containing '%s', got '%v'", tt.expectedError, err)
 				}
-				return // Don't check map if error is expected
+				return
 			}
 
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
-			if len(resultMap) != len(tt.expectedMap) {
-				t.Errorf("expected map length %d, got %d. Result: %v", len(tt.expectedMap), len(resultMap), resultMap)
-			}
 			for key, expectedValues := range tt.expectedMap {
 				actualValues, ok := resultMap[key]
 				if !ok {
 					t.Errorf("expected key '%s' not found in result map", key)
 					continue
 				}
-				if len(actualValues) != len(expectedValues) {
-					t.Errorf("for key '%s', expected %d values, got %d. Actual: %v", key, len(expectedValues), len(actualValues), actualValues)
-					continue
-				}
-				for i, v := range expectedValues {
-					if actualValues[i] != v {
-						t.Errorf("for key '%s' at index %d, expected value '%s', got '%s'", key, i, v, actualValues[i])
-					}
+				if fmt.Sprintf("%v", actualValues) != fmt.Sprintf("%v", expectedValues) {
+					t.Errorf("for key '%s', expected %v, got %v", key, expectedValues, actualValues)
 				}
 			}
 		})

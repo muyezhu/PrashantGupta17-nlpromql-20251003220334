@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/prashantgupta17/nlpromql/llm"
 	"github.com/prashantgupta17/nlpromql/prompts"
@@ -31,6 +32,61 @@ func (c *LangChainClient) GetMetricSynonyms(metricMap map[string]string) (map[st
 		return nil, errors.New("LangChain LLM model is not initialized")
 	}
 
+	// Create a slice of maps to hold the batches
+	var batches []map[string]string
+	currentBatch := make(map[string]string)
+
+	for metric, description := range metricMap {
+		currentBatch[metric] = description
+		if len(currentBatch) >= 20 {
+			batches = append(batches, currentBatch)
+			currentBatch = make(map[string]string)
+		}
+	}
+
+	if len(currentBatch) > 0 {
+		batches = append(batches, currentBatch)
+	}
+
+	var wg sync.WaitGroup
+	resultsChan := make(chan map[string][]string, len(batches))
+	errChan := make(chan error, len(batches))
+
+	for _, batch := range batches {
+		wg.Add(1)
+		go func(b map[string]string) {
+			defer wg.Done()
+			synonyms, err := c.getMetricSynonymsBatch(b)
+			if err != nil {
+				errChan <- err
+				return
+			}
+			resultsChan <- synonyms
+		}(batch)
+	}
+
+	wg.Wait()
+	close(resultsChan)
+	close(errChan)
+
+	allSynonyms := make(map[string][]string)
+	for err := range errChan {
+		// For now, return the first error we encounter.
+		// Depending on requirements, you might want to collect all errors.
+		return nil, err
+	}
+
+	for result := range resultsChan {
+		for metric, syns := range result {
+			allSynonyms[metric] = syns
+		}
+	}
+
+	return allSynonyms, nil
+}
+
+// getMetricSynonymsBatch processes a single batch of metrics.
+func (c *LangChainClient) getMetricSynonymsBatch(metricMap map[string]string) (map[string][]string, error) {
 	metricMapJSON, err := json.MarshalIndent(metricMap, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("error marshalling metricMap: %w", err)
@@ -38,27 +94,13 @@ func (c *LangChainClient) GetMetricSynonyms(metricMap map[string]string) (map[st
 
 	prompt := fmt.Sprintf(prompts.MetricSynonymPrompt, string(metricMapJSON))
 
-	// TODO: Adjust for potential differences in how various models handle chat/completion and system prompts.
-	// This is a simplified example assuming a completion-style model.
-	// For chat models, the call would be llms.GenerateFromSinglePrompt or similar with specific message structuring.
-
-	// Using llms.Call directly for simplicity, assuming the model supports simple text in/out.
-	// More complex models/scenarios might require llms.CreateChatCompletion or llms.GenerateContent.
-	// Corrected: llms.Call is a method on the model instance: c.llmModel.Call
-	response, err := c.llmModel.Call(context.Background(), prompt) // Removed c.llmModel from args, added relevant llms.CallOptions if needed
+	response, err := c.llmModel.Call(context.Background(), prompt)
 	if err != nil {
 		return nil, fmt.Errorf("LangChain LLM call failed: %w", err)
 	}
 
 	var synonyms map[string][]string
 	if err := json.Unmarshal([]byte(response), &synonyms); err != nil {
-		// Fallback: if the response is not a valid JSON map, wrap it in a "response" key.
-		// This handles cases where the LLM might return a raw string or a list not directly unmarshallable.
-		// More robust error handling and response parsing might be needed here based on observed LLM outputs.
-		// e.g. some models might wrap their json output in ```json ... ```
-		// For now, we'll try to unmarshal as is, and if it fails, assume it's a string that needs to be wrapped,
-		// or it's a malformed JSON.
-		// A more sophisticated approach would involve inspecting the string, trying to clean it, etc.
 		return nil, fmt.Errorf("error unmarshalling LLM response: %w. Raw response: %s", err, response)
 	}
 
@@ -71,6 +113,52 @@ func (c *LangChainClient) GetLabelSynonyms(labelNames []string) (map[string][]st
 		return nil, errors.New("LangChain LLM model is not initialized")
 	}
 
+	var batches [][]string
+	for i := 0; i < len(labelNames); i += 20 {
+		end := i + 20
+		if end > len(labelNames) {
+			end = len(labelNames)
+		}
+		batches = append(batches, labelNames[i:end])
+	}
+
+	var wg sync.WaitGroup
+	resultsChan := make(chan map[string][]string, len(batches))
+	errChan := make(chan error, len(batches))
+
+	for _, batch := range batches {
+		wg.Add(1)
+		go func(b []string) {
+			defer wg.Done()
+			synonyms, err := c.getLabelSynonymsBatch(b)
+			if err != nil {
+				errChan <- err
+				return
+			}
+			resultsChan <- synonyms
+		}(batch)
+	}
+
+	wg.Wait()
+	close(resultsChan)
+	close(errChan)
+
+	allSynonyms := make(map[string][]string)
+	for err := range errChan {
+		return nil, err // Return first error
+	}
+
+	for result := range resultsChan {
+		for label, syns := range result {
+			allSynonyms[label] = syns
+		}
+	}
+
+	return allSynonyms, nil
+}
+
+// getLabelSynonymsBatch processes a single batch of labels.
+func (c *LangChainClient) getLabelSynonymsBatch(labelNames []string) (map[string][]string, error) {
 	labelNamesJSON, err := json.MarshalIndent(labelNames, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("error marshalling labelNames: %w", err)
@@ -78,8 +166,7 @@ func (c *LangChainClient) GetLabelSynonyms(labelNames []string) (map[string][]st
 
 	prompt := fmt.Sprintf(prompts.LabelSynonymPrompt, string(labelNamesJSON))
 
-	// Corrected: llms.Call is a method on the model instance: c.llmModel.Call
-	response, err := c.llmModel.Call(context.Background(), prompt) // Removed c.llmModel from args
+	response, err := c.llmModel.Call(context.Background(), prompt)
 	if err != nil {
 		return nil, fmt.Errorf("LangChain LLM call failed: %w", err)
 	}
