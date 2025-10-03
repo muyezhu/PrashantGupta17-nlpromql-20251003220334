@@ -5,11 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"sync"
 
 	"github.com/prashantgupta17/nlpromql/llm"
 	"github.com/prashantgupta17/nlpromql/prompts"
 	"github.com/tmc/langchaingo/llms"
 	// Dependencies for specific llms.Model implementations are managed in main.go
+)
+
+const (
+	defaultMetricSynonymBatchSize = 10
+	defaultLabelSynonymBatchSize  = 10
 )
 
 // LangChainClient implements the llm.LLMClient interface using LangChainGo.
@@ -31,38 +38,99 @@ func (c *LangChainClient) GetMetricSynonyms(metricMap map[string]string) (map[st
 		return nil, errors.New("LangChain LLM model is not initialized")
 	}
 
-	metricMapJSON, err := json.MarshalIndent(metricMap, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("error marshalling metricMap: %w", err)
+	if len(metricMap) == 0 {
+		return map[string][]string{}, nil
 	}
 
-	prompt := fmt.Sprintf(prompts.MetricSynonymPrompt, string(metricMapJSON))
+	metricNames := make([]string, 0, len(metricMap))
+	for name := range metricMap {
+		metricNames = append(metricNames, name)
+	}
+	sort.Strings(metricNames)
 
-	// TODO: Adjust for potential differences in how various models handle chat/completion and system prompts.
-	// This is a simplified example assuming a completion-style model.
-	// For chat models, the call would be llms.GenerateFromSinglePrompt or similar with specific message structuring.
-
-	// Using llms.Call directly for simplicity, assuming the model supports simple text in/out.
-	// More complex models/scenarios might require llms.CreateChatCompletion or llms.GenerateContent.
-	// Corrected: llms.Call is a method on the model instance: c.llmModel.Call
-	response, err := c.llmModel.Call(context.Background(), prompt) // Removed c.llmModel from args, added relevant llms.CallOptions if needed
-	if err != nil {
-		return nil, fmt.Errorf("LangChain LLM call failed: %w", err)
+	batchSize := defaultMetricSynonymBatchSize
+	if batchSize <= 0 {
+		batchSize = len(metricNames)
 	}
 
-	var synonyms map[string][]string
-	if err := json.Unmarshal([]byte(response), &synonyms); err != nil {
-		// Fallback: if the response is not a valid JSON map, wrap it in a "response" key.
-		// This handles cases where the LLM might return a raw string or a list not directly unmarshallable.
-		// More robust error handling and response parsing might be needed here based on observed LLM outputs.
-		// e.g. some models might wrap their json output in ```json ... ```
-		// For now, we'll try to unmarshal as is, and if it fails, assume it's a string that needs to be wrapped,
-		// or it's a malformed JSON.
-		// A more sophisticated approach would involve inspecting the string, trying to clean it, etc.
-		return nil, fmt.Errorf("error unmarshalling LLM response: %w. Raw response: %s", err, response)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	result := make(map[string][]string, len(metricMap))
+	var resultMu sync.Mutex
+	var wg sync.WaitGroup
+	errCh := make(chan error, (len(metricNames)+batchSize-1)/batchSize)
+
+	for i := 0; i < len(metricNames); i += batchSize {
+		end := i + batchSize
+		if end > len(metricNames) {
+			end = len(metricNames)
+		}
+		batchKeys := append([]string(nil), metricNames[i:end]...)
+
+		wg.Add(1)
+		go func(keys []string) {
+			defer wg.Done()
+
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+
+			batchMap := make(map[string]string, len(keys))
+			for _, key := range keys {
+				batchMap[key] = metricMap[key]
+			}
+
+			batchJSON, err := json.MarshalIndent(batchMap, "", "  ")
+			if err != nil {
+				select {
+				case errCh <- fmt.Errorf("error marshalling metric batch: %w", err):
+				default:
+				}
+				cancel()
+				return
+			}
+
+			prompt := fmt.Sprintf(prompts.MetricSynonymPrompt, string(batchJSON))
+
+			response, err := c.llmModel.Call(ctx, prompt)
+			if err != nil {
+				select {
+				case errCh <- fmt.Errorf("LangChain LLM call failed: %w", err):
+				default:
+				}
+				cancel()
+				return
+			}
+
+			var batchSynonyms map[string][]string
+			if err := json.Unmarshal([]byte(response), &batchSynonyms); err != nil {
+				select {
+				case errCh <- fmt.Errorf("error unmarshalling LLM response: %w. Raw response: %s", err, response):
+				default:
+				}
+				cancel()
+				return
+			}
+
+			resultMu.Lock()
+			for metric, synonyms := range batchSynonyms {
+				result[metric] = synonyms
+			}
+			resultMu.Unlock()
+		}(batchKeys)
 	}
 
-	return synonyms, nil
+	wg.Wait()
+	close(errCh)
+
+	if err, ok := <-errCh; ok {
+		return nil, err
+	}
+
+	return result, nil
 }
 
 // GetLabelSynonyms gets synonyms for the given labels from the LLM.
@@ -71,25 +139,88 @@ func (c *LangChainClient) GetLabelSynonyms(labelNames []string) (map[string][]st
 		return nil, errors.New("LangChain LLM model is not initialized")
 	}
 
-	labelNamesJSON, err := json.MarshalIndent(labelNames, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("error marshalling labelNames: %w", err)
+	if len(labelNames) == 0 {
+		return map[string][]string{}, nil
 	}
 
-	prompt := fmt.Sprintf(prompts.LabelSynonymPrompt, string(labelNamesJSON))
-
-	// Corrected: llms.Call is a method on the model instance: c.llmModel.Call
-	response, err := c.llmModel.Call(context.Background(), prompt) // Removed c.llmModel from args
-	if err != nil {
-		return nil, fmt.Errorf("LangChain LLM call failed: %w", err)
+	batchSize := defaultLabelSynonymBatchSize
+	if batchSize <= 0 {
+		batchSize = len(labelNames)
 	}
 
-	var synonyms map[string][]string
-	if err := json.Unmarshal([]byte(response), &synonyms); err != nil {
-		return nil, fmt.Errorf("error unmarshalling LLM response: %w. Raw response: %s", err, response)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	result := make(map[string][]string, len(labelNames))
+	var resultMu sync.Mutex
+	var wg sync.WaitGroup
+	errCh := make(chan error, (len(labelNames)+batchSize-1)/batchSize)
+
+	for i := 0; i < len(labelNames); i += batchSize {
+		end := i + batchSize
+		if end > len(labelNames) {
+			end = len(labelNames)
+		}
+		batchNames := append([]string(nil), labelNames[i:end]...)
+
+		wg.Add(1)
+		go func(names []string) {
+			defer wg.Done()
+
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+
+			batchJSON, err := json.MarshalIndent(names, "", "  ")
+			if err != nil {
+				select {
+				case errCh <- fmt.Errorf("error marshalling label batch: %w", err):
+				default:
+				}
+				cancel()
+				return
+			}
+
+			prompt := fmt.Sprintf(prompts.LabelSynonymPrompt, string(batchJSON))
+
+			response, err := c.llmModel.Call(ctx, prompt)
+			if err != nil {
+				select {
+				case errCh <- fmt.Errorf("LangChain LLM call failed: %w", err):
+				default:
+				}
+				cancel()
+				return
+			}
+
+			var batchSynonyms map[string][]string
+			if err := json.Unmarshal([]byte(response), &batchSynonyms); err != nil {
+				select {
+				case errCh <- fmt.Errorf("error unmarshalling LLM response: %w. Raw response: %s", err, response):
+				default:
+				}
+				cancel()
+				return
+			}
+
+			resultMu.Lock()
+			for label, synonyms := range batchSynonyms {
+				result[label] = synonyms
+			}
+			resultMu.Unlock()
+		}(batchNames)
 	}
 
-	return synonyms, nil
+	wg.Wait()
+	close(errCh)
+
+	if err, ok := <-errCh; ok {
+		return nil, err
+	}
+
+	return result, nil
 }
 
 // ProcessUserQuery processes the user query and returns relevant information.

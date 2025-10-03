@@ -3,15 +3,15 @@ package langchain_test
 import (
 	"context"
 	"errors"
-	"testing"
-	"strings" // Added for strings.Contains
 	"fmt"     // Added for fmt.Sprintf in ProcessUserQuery test
+	"strings" // Added for strings.Contains
+	"testing"
 
 	"github.com/prashantgupta17/nlpromql/langchain" // Package to be tested
 	"github.com/tmc/langchaingo/llms"
 	// "github.com/tmc/langchaingo/schema" // Removed unused import
-	"encoding/json" // Added for GetPromQLFromLLM test
-	"github.com/prashantgupta17/nlpromql/llm" // Added for GetPromQLFromLLM test (llm.RelevantMetricsMap etc.)
+	"encoding/json"                               // Added for GetPromQLFromLLM test
+	"github.com/prashantgupta17/nlpromql/llm"     // Added for GetPromQLFromLLM test (llm.RelevantMetricsMap etc.)
 	"github.com/prashantgupta17/nlpromql/prompts" // Added for GetPromQLFromLLM test (prompts.SystemPrompt)
 )
 
@@ -162,9 +162,6 @@ func TestLangChainClient_ProcessUserQuery(t *testing.T) {
 }
 
 func TestLangChainClient_GetLabelSynonyms(t *testing.T) {
-	mock := &mockLLM{}
-	client := langchain.NewLangChainClient(mock)
-
 	tests := []struct {
 		name          string
 		labelNames    []string
@@ -172,6 +169,7 @@ func TestLangChainClient_GetLabelSynonyms(t *testing.T) {
 		mockError     error
 		expectedMap   map[string][]string
 		expectedError string
+		customCall    func(ctx context.Context, prompt string, options ...llms.CallOption) (string, error)
 	}{
 		{
 			name:         "successful response",
@@ -194,18 +192,52 @@ func TestLangChainClient_GetLabelSynonyms(t *testing.T) {
 			expectedError: "error unmarshalling LLM response",
 		},
 		{
-			name:          "empty label names",
-			labelNames:    []string{},
-			mockResponse:  `{}`,
-			mockError:     nil,
-			expectedMap:   map[string][]string{},
+			name:         "empty label names",
+			labelNames:   []string{},
+			mockResponse: `{}`,
+			mockError:    nil,
+			expectedMap:  map[string][]string{},
+		},
+		{
+			name:       "batched label requests",
+			labelNames: []string{"label01", "label02", "label03", "label04", "label05", "label06", "label07", "label08", "label09", "label10", "label11"},
+			customCall: func(ctx context.Context, prompt string, options ...llms.CallOption) (string, error) {
+				labels := extractLabelBatchFromPrompt(t, prompt)
+				responseMap := make(map[string][]string, len(labels))
+				for _, label := range labels {
+					responseMap[label] = []string{label + "_syn"}
+				}
+				respBytes, err := json.Marshal(responseMap)
+				if err != nil {
+					return "", err
+				}
+				return string(respBytes), nil
+			},
+			expectedMap: map[string][]string{
+				"label01": {"label01_syn"},
+				"label02": {"label02_syn"},
+				"label03": {"label03_syn"},
+				"label04": {"label04_syn"},
+				"label05": {"label05_syn"},
+				"label06": {"label06_syn"},
+				"label07": {"label07_syn"},
+				"label08": {"label08_syn"},
+				"label09": {"label09_syn"},
+				"label10": {"label10_syn"},
+				"label11": {"label11_syn"},
+			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			mock := &mockLLM{}
+			client := langchain.NewLangChainClient(mock)
+
 			mock.CallFunc = func(ctx context.Context, prompt string, options ...llms.CallOption) (string, error) {
-				// TODO: Could add prompt validation here if needed, e.g., check if labelNamesJSON is in prompt
+				if tt.customCall != nil {
+					return tt.customCall(ctx, prompt, options...)
+				}
 				return tt.mockResponse, tt.mockError
 			}
 
@@ -247,6 +279,45 @@ func TestLangChainClient_GetLabelSynonyms(t *testing.T) {
 	}
 }
 
+func extractMetricBatchFromPrompt(t *testing.T, prompt string) map[string]string {
+	t.Helper()
+	batchJSON := extractBatchJSON(t, prompt)
+	var batch map[string]string
+	if err := json.Unmarshal([]byte(batchJSON), &batch); err != nil {
+		t.Fatalf("failed to unmarshal metric batch JSON: %v", err)
+	}
+	return batch
+}
+
+func extractLabelBatchFromPrompt(t *testing.T, prompt string) []string {
+	t.Helper()
+	batchJSON := extractBatchJSON(t, prompt)
+	var batch []string
+	if err := json.Unmarshal([]byte(batchJSON), &batch); err != nil {
+		t.Fatalf("failed to unmarshal label batch JSON: %v", err)
+	}
+	return batch
+}
+
+func extractBatchJSON(t *testing.T, prompt string) string {
+	t.Helper()
+	const prefix = "Metric Data:\n\n"
+	startIdx := strings.Index(prompt, prefix)
+	if startIdx == -1 {
+		t.Fatalf("prompt missing metric data section: %s", prompt)
+	}
+	startIdx += len(prefix)
+
+	const suffix = "\n\nOutput the results"
+	endIdx := strings.Index(prompt[startIdx:], suffix)
+	if endIdx == -1 {
+		t.Fatalf("prompt missing output delimiter: %s", prompt)
+	}
+
+	batchJSON := prompt[startIdx : startIdx+endIdx]
+	return strings.TrimSpace(batchJSON)
+}
+
 func TestLangChainClient_GetPromQLFromLLM(t *testing.T) {
 	mock := &mockLLM{}
 	client := langchain.NewLangChainClient(mock)
@@ -266,16 +337,16 @@ func TestLangChainClient_GetPromQLFromLLM(t *testing.T) {
 	}
 
 	tests := []struct {
-		name              string
-		userQuery         string
-		relevantMetrics   llm.RelevantMetricsMap
-		relevantLabels    llm.RelevantLabelsMap
-		relevantHistory   map[string]interface{}
-		mockResponse      *llms.ContentResponse
-		mockError         error
-		expectedPromQLs   []string
-		expectedError     string
-		checkPrompt       bool // Flag to enable prompt checking for specific test cases
+		name            string
+		userQuery       string
+		relevantMetrics llm.RelevantMetricsMap
+		relevantLabels  llm.RelevantLabelsMap
+		relevantHistory map[string]interface{}
+		mockResponse    *llms.ContentResponse
+		mockError       error
+		expectedPromQLs []string
+		expectedError   string
+		checkPrompt     bool // Flag to enable prompt checking for specific test cases
 	}{
 		{
 			name:            "successful response",
@@ -401,11 +472,7 @@ func TestLangChainClient_GetPromQLFromLLM(t *testing.T) {
 	}
 }
 
-
 func TestLangChainClient_GetMetricSynonyms(t *testing.T) {
-	mock := &mockLLM{}
-	client := langchain.NewLangChainClient(mock)
-
 	tests := []struct {
 		name          string
 		metricMap     map[string]string
@@ -413,6 +480,7 @@ func TestLangChainClient_GetMetricSynonyms(t *testing.T) {
 		mockError     error
 		expectedMap   map[string][]string
 		expectedError string
+		customCall    func(ctx context.Context, prompt string, options ...llms.CallOption) (string, error)
 	}{
 		{
 			name:         "successful response",
@@ -435,17 +503,64 @@ func TestLangChainClient_GetMetricSynonyms(t *testing.T) {
 			expectedError: "error unmarshalling LLM response", // Error message should contain this
 		},
 		{
-			name:          "empty metric map",
-			metricMap:     map[string]string{},
-			mockResponse:  `{}`,
-			mockError:     nil,
-			expectedMap:   map[string][]string{},
+			name:         "empty metric map",
+			metricMap:    map[string]string{},
+			mockResponse: `{}`,
+			mockError:    nil,
+			expectedMap:  map[string][]string{},
+		},
+		{
+			name: "batched metric requests",
+			metricMap: map[string]string{
+				"metric01": "desc01",
+				"metric02": "desc02",
+				"metric03": "desc03",
+				"metric04": "desc04",
+				"metric05": "desc05",
+				"metric06": "desc06",
+				"metric07": "desc07",
+				"metric08": "desc08",
+				"metric09": "desc09",
+				"metric10": "desc10",
+				"metric11": "desc11",
+			},
+			customCall: func(ctx context.Context, prompt string, options ...llms.CallOption) (string, error) {
+				batchMetrics := extractMetricBatchFromPrompt(t, prompt)
+				responseMap := make(map[string][]string, len(batchMetrics))
+				for metricName := range batchMetrics {
+					responseMap[metricName] = []string{metricName + "_syn"}
+				}
+				respBytes, err := json.Marshal(responseMap)
+				if err != nil {
+					return "", err
+				}
+				return string(respBytes), nil
+			},
+			expectedMap: map[string][]string{
+				"metric01": {"metric01_syn"},
+				"metric02": {"metric02_syn"},
+				"metric03": {"metric03_syn"},
+				"metric04": {"metric04_syn"},
+				"metric05": {"metric05_syn"},
+				"metric06": {"metric06_syn"},
+				"metric07": {"metric07_syn"},
+				"metric08": {"metric08_syn"},
+				"metric09": {"metric09_syn"},
+				"metric10": {"metric10_syn"},
+				"metric11": {"metric11_syn"},
+			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			mock := &mockLLM{}
+			client := langchain.NewLangChainClient(mock)
+
 			mock.CallFunc = func(ctx context.Context, prompt string, options ...llms.CallOption) (string, error) {
+				if tt.customCall != nil {
+					return tt.customCall(ctx, prompt, options...)
+				}
 				return tt.mockResponse, tt.mockError
 			}
 
